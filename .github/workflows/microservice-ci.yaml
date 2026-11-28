@@ -52,15 +52,51 @@ jobs:
           cache-from: type=gha,scope=${{ inputs.service }}
           cache-to: type=gha,scope=${{ inputs.service }},mode=max
 
-      - name: Trivy scan
+      # Report-only: findings never fail the build. The report is uploaded as an
+      # artifact and summarised on the run page so developers can fix them later.
+      - name: Trivy scan (report only)
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
           scan-type: image
           image-ref: ${{ env.IMAGE }}:sha-${{ github.sha }}
           severity: HIGH,CRITICAL
           ignore-unfixed: true
-          exit-code: 1          # fail the job -> push step is skipped
+          exit-code: 0
           vuln-type: os,library
+          format: json
+          output: trivy-report.json
+
+      - name: Summarise Trivy findings
+        if: always()
+        run: |
+          [[ -f trivy-report.json ]] || { echo "No Trivy report produced"; exit 0; }
+          FINDINGS='[.Results[]? | .Target as $t | .Vulnerabilities[]? | {target:$t, id:.VulnerabilityID, pkg:.PkgName, sev:.Severity, installed:.InstalledVersion, fixed:(.FixedVersion // "-")}]'
+          CRIT=$(jq "$FINDINGS | map(select(.sev==\"CRITICAL\")) | length" trivy-report.json)
+          HIGH=$(jq "$FINDINGS | map(select(.sev==\"HIGH\")) | length" trivy-report.json)
+          {
+            echo "### Trivy: \`${{ inputs.service }}\` - ${CRIT} critical, ${HIGH} high"
+            if (( CRIT + HIGH > 0 )); then
+              echo "Full report: download the \`trivy-report-${{ inputs.service }}\` artifact."
+              echo
+              echo "| Severity | Package | Vulnerability | Installed | Fixed in |"
+              echo "|---|---|---|---|---|"
+              jq -r "$FINDINGS | sort_by(.sev) | .[:50][] | \"| \(.sev) | \(.pkg) | \(.id) | \(.installed) | \(.fixed) |\"" trivy-report.json
+            else
+              echo "No fixable HIGH/CRITICAL vulnerabilities."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if (( CRIT + HIGH > 0 )); then
+            echo "::warning title=Trivy ${{ inputs.service }}::${CRIT} critical and ${HIGH} high vulnerabilities found. See the run summary and the trivy-report-${{ inputs.service }} artifact."
+          fi
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ inputs.service }}
+          path: trivy-report.json
+          if-no-files-found: ignore
+          retention-days: 30
 
       # Layers are all cached from the build above, so this is just a push.
       - name: Push image

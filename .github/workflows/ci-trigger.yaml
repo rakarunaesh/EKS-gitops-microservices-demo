@@ -5,6 +5,14 @@ on:
     branches: [ main ]
     paths:
       - "src/**"
+  # Manual run from the Actions tab: build one service or all of them.
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Service folder under src/ to build (e.g. frontend), or 'all'"
+        required: false
+        default: "all"
+        type: string
 
 # Least privilege at top level; the build job grants itself packages: write.
 permissions:
@@ -34,10 +42,16 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          SERVICE_INPUT: ${{ inputs.service }}
         run: |
           set -euo pipefail
-          # First push / force-push: before is all zeros or missing -> rebuild everything
-          if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+          if [[ "$EVENT" == "workflow_dispatch" && -n "$SERVICE_INPUT" && "$SERVICE_INPUT" != "all" ]]; then
+            # Manual run for a single service
+            [[ -d "src/$SERVICE_INPUT" ]] || { echo "No such service: src/$SERVICE_INPUT"; exit 1; }
+            FILES="src/$SERVICE_INPUT/x"
+          # Manual 'all', first push, or force-push: no usable before -> rebuild everything
+          elif [[ "$EVENT" == "workflow_dispatch" ]] || [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             FILES=$(ls -d src/*/ )
           else
             FILES=$(git diff --name-only "$BEFORE" "$SHA" -- src/ || true)

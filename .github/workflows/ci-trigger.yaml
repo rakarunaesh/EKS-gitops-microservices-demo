@@ -1,0 +1,66 @@
+name: Microservices Trigger CI
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "src/**"
+
+# Least privilege at top level; the build job grants itself packages: write.
+permissions:
+  contents: read
+
+# Never cancel on main: detect-changes diffs before..sha, so cancelling a run
+# would silently drop that commit's changes. Queue instead.
+concurrency:
+  group: ci-trigger-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      services: ${{ steps.changed.outputs.services }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needed for multi-commit pushes; blobs are cheap vs. full clone below
+          filter: blob:none
+
+      - name: Detect changed services
+        id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # First push / force-push: before is all zeros or missing -> rebuild everything
+          if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            FILES=$(ls -d src/*/ )
+          else
+            FILES=$(git diff --name-only "$BEFORE" "$SHA" -- src/ || true)
+          fi
+
+          SERVICES=$(printf '%s\n' "$FILES" \
+            | { grep '^src/' || true; } \
+            | cut -d'/' -f2 | sort -u | grep -v '^$' \
+            | jq -R -s -c 'split("\n")[:-1]')
+
+          echo "Detected services: $SERVICES"
+          echo "services=$SERVICES" >> "$GITHUB_OUTPUT"
+
+  build-and-push:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.services != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJson(needs.detect-changes.outputs.services) }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/microservice-ci.yaml
+    with:
+      service: ${{ matrix.service }}

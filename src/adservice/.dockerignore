@@ -1,0 +1,14 @@
+.git
+.gitignore
+.gradle/
+build/
+out/
+.idea/
+.vscode/
+*.iml
+*.md
+genproto.sh
+.env
+.env.*
+*.pem
+*.key

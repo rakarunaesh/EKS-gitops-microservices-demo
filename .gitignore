@@ -47,3 +47,6 @@ ca.cer
 *.zip
 client_secret*.json
 credentials.json
+
+# Packaged Helm charts
+*.tgz

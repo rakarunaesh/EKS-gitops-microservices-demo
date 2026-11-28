@@ -1,0 +1,43 @@
+name: Publish Helm Chart
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "helm-chart/Chart.yaml"
+      - "helm-chart/templates/**"
+      # values.yaml is deliberately NOT a trigger: the image updater commits tag
+      # changes there, which must not republish the chart.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: helm-chart-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - name: Lint
+        run: helm lint helm-chart
+
+      - name: Package
+        run: helm package helm-chart --destination dist
+
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      # Pushes to oci://ghcr.io/<owner>/onlineboutique:<Chart.yaml version>
+      - name: Push chart
+        run: helm push dist/*.tgz "oci://ghcr.io/${{ github.repository_owner }}"

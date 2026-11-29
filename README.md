@@ -2274,523 +2274,141 @@ Check all the availble metrices
 
 ## 2. Logging
 
-- we will use elasticsearch for logsstore, filebeat for log shipping and kibana for the visualization.
+We use **Loki** as the log store, **Fluent Bit** as the log shipper and **Grafana** (already installed above) to search the logs. This replaces the earlier Elasticsearch / Filebeat / Kibana setup: Loki only indexes labels and keeps compressed log lines, so it needs far less memory and disk, which matters on small nodes.
 
 ```
-NOTE: We need the EBS csi driver EKS addon for elasticsearch to dynamically provision an EBS volume.
+Pods (JSON logs) -> Fluent Bit (DaemonSet, one per node) -> Loki -> Grafana (Explore / dashboards)
 ```
 
-You can follow the below steps for EBS csi driver installation:
-
-Add the addon if not added through terraform:
-
-```bash
-aws eks describe-addon-versions --addon-name aws-ebs-csi-driver
-```
-
-List all the addons to verify:
-
-```bash
-aws eks list-addons --cluster-name <cluster name>
-```
-
-
-
-Create an IAM role and attach a policy. AWS maintains an AWS managed policy or you can create your own custom policy. You can create an IAM role and attach the AWS managed policy with the following command. Replace `*my-cluster*` with the name of your cluster. The command deploys an AWS CloudFormation stack that creates an IAM role and attaches the IAM policy to it.
-
-Run:
-
-```bash
-eksctl create iamserviceaccount \
-   --cluster my-cluster \
-   --namespace kube-system \
-   --name ebs-csi-controller-sa \
-   --attach-policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy \
-   --override-existing-serviceaccounts \
-   --approve
-```
-Make sure EBS csi driver is added. 
-Take the role name from the cloudformation template output.
-```
-eksctl create addon --cluster terraform-cluster --name aws-ebs-csi-driver --version latest \
-    --service-account-role-arn arn:aws:iam::224075521056:role/eksctl-terraform-cluster-addon-iamserviceacco-Role1-AXN8WDL6k09R --force
-```
-make sure all the pods are running:
-
-```bash
-kubectl get pods -n kube-system | grep ebs
-
-ebs-csi-controller-5b7d5799f-4tqhp             6/6     Running   0          18s
-ebs-csi-controller-5b7d5799f-5tsbr             6/6     Running   0          18s
-ebs-csi-node-99j8w                             3/3     Running   0          26m
-ebs-csi-node-g2q2f                             3/3     Running   0          26m
-
-```
-
-Create a namespace:
-
-```bash
-kubectl create ns logging
-```
-
-Install **`eck-operator`:**
-
-Docs: [https://artifacthub.io/packages/helm/elastic/eck-operator](https://artifacthub.io/packages/helm/elastic/eck-operator)
-
-```bash
-helm repo add elastic https://helm.elastic.co
-helm install eck-operator elastic/eck-operator --version 3.3.0 -n logging
-```
-
-Create a storageclass so that elastic search can dynamically provision volume in AWS.
-
- **vi `observability/storageclass.yaml`** 
-
-```
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: ebs-aws
-  annotations:
-    storageclass.kubernetes.io/is-default-class: "true"
-provisioner: ebs.csi.aws.com
-reclaimPolicy: Delete
-volumeBindingMode: WaitForFirstConsumer
-```
-
-apply the yaml file.
-
-```bash
-kubectl apply -f observability/storageclass.yaml 
-```
-
-See the storage class, you should see 2 storage classes
-
-one is default another one we just have created and set to default.
-
-```bash
-kubectl  get storageclass
- 
-NAME                PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
-ebs-aws (default)   ebs.csi.aws.com         Delete          WaitForFirstConsumer   false                  6s
-gp2                 kubernetes.io/aws-ebs   Delete          WaitForFirstConsumer   false 
-```
-
-### Now Lets install the ECK- Components which the operator will manage:
-
-Install **`eck-elasticsearch`:**
-
-Docs: [https://artifacthub.io/packages/helm/elastic/eck-elasticsearch](https://artifacthub.io/packages/helm/elastic/eck-elasticsearch)
-
-Run:
-
-```bash
-helm install eck-elasticsearch elastic/eck-elasticsearch --version 0.18.0 -n logging
-```
-
-Make sure its running:
-
-```bash
-kubectl get po -n logging
-
-NAME                             READY   STATUS    RESTARTS   AGE
-eck-elasticsearch-es-default-0   1/1     Running   0          3m14s
-elastic-operator-0               1/1     Running   0          44m
-```
-
-You can check the CR as well:
-
-```bash
-kubectl get elasticsearch -n logging
-```
-
-Additionally you can check the EBS csi driver has donne its job , its dynamically provisioned a volume and attched to that pod
-
-```bash
-kubectl get pv
-
-NAME                                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM                                                       STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
-pvc-f1441351-e44e-4c1b-a28f-fa9d636b5dfb   1Gi        RWO            Delete           Bound    logging/elasticsearch-data-eck-elasticsearch-es-default-0   ebs-aws        <unset>                          110s
-
-```
-
-```bash
-kubectl  get pvc -n logging
-
-NAME                                                STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
-elasticsearch-data-eck-elasticsearch-es-default-0   Bound    pvc-f1441351-e44e-4c1b-a28f-fa9d636b5dfb   1Gi        RWO            ebs-aws        <unset>                 3m39s
-
-```
-
-### Install **`eck-beat`** for shipping the log:
-
-We will use Filebeat:
-
-Docs: [https://artifacthub.io/packages/helm/elastic/eck-beats](https://artifacthub.io/packages/helm/elastic/eck-beats)
-
-Run to get the values:
-
-```bash
-helm show values elastic/eck-beats --version 0.18.0 > observability/helm-values/eck-beats-0.18.0.yaml
-```
-
-Edit the file:
-
-And add the following
-
-Reference from this Doc: [https://www.elastic.co/docs/deploy-manage/deploy/cloud-on-k8s/configuration-beats#k8s-beat-chose-the-deployment-model](https://www.elastic.co/docs/deploy-manage/deploy/cloud-on-k8s/configuration-beats#k8s-beat-chose-the-deployment-model)
-
-https://www.elastic.co/docs/deploy-manage/deploy/cloud-on-k8s/configuration-examples-beats
-
-vi **`observability/helm-values/eck-beats-0.18.0.yaml`**
-
-```bash
----
-
-version: 9.3.0
-
-labels: {}
-
-annotations: {}
-
-type: filebeat
-
-elasticsearchRef:
-  name: eck-elasticsearch
-  namespace: logging
-
-daemonSet:
-  podTemplate:
-    spec:
-      serviceAccount: elastic-beat-filebeat
-      automountServiceAccountToken: true
-      terminationGracePeriodSeconds: 30
-      dnsPolicy: ClusterFirstWithHostNet
-      hostNetwork: true
-      containers:
-        - name: filebeat
-          securityContext:
-            runAsUser: 0
-          env:
-          - name: NODE_NAME
-            valueFrom:
-              fieldRef:
-                fieldPath: spec.nodeName
-          volumeMounts:
-          - mountPath: /var/log/containers
-            name: varlogcontainers
-          - mountPath: /var/log/pods
-            name: varlogpods
-          - mountPath: /var/lib/docker/containers
-            name: varlibdockercontainers  
-      volumes:
-        - name: varlogcontainers
-          hostPath:
-            path: /var/log/containers
-            type: Directory
-        - name: varlogpods
-          hostPath:
-            path: /var/log/pods
-            type: Directory
-        - name: varlibdockercontainers
-          hostPath:
-            path: /var/lib/docker/containers
-
-config:
-  filebeat:
-      autodiscover:
-        providers:
-        - node: ${NODE_NAME}
-          type: kubernetes
-          hints:
-            enabled: true
-            default_config:
-              type: filestream
-              id: kubernetes-container-logs-${data.kubernetes.pod.name}-${data.kubernetes.container.id}
-              paths:
-              - /var/log/containers/*${data.kubernetes.container.id}.log
-              parsers:
-              - container: {}
-              prospector:
-                scanner:
-                  fingerprint.enabled: true
-                  symlinks: true
-              file_identity.fingerprint: {}
-  processors:
-   - add_cloud_metadata: {}
-   - add_host_metadata: {}
-
-secureSettings: []
-
-serviceAccount:
-  name: elastic-beat-filebeat
-  namespace: logging
-
-clusterRoleBinding:
-  name: elastic-beat-autodiscover-binding
-  subjects:
-  - kind: ServiceAccount
-    name: elastic-beat-filebeat
-    namespace: logging
-  roleRef:
-    kind: ClusterRole
-    name: elastic-beat-autodiscover
-    apiGroup: rbac.authorization.k8s.io
-
-clusterRole:
-  name: elastic-beat-autodiscover
-  rules:
-  - apiGroups: [""]
-    resources:
-    - events
-    - pods
-    - namespaces
-    - nodes
-    verbs:
-    - get
-    - watch
-    - list
-  - apiGroups: ["apps"]
-    resources:
-    - replicasets
-    verbs:
-    - get
-    - list
-    - watch
-  - apiGroups: ["batch"]
-    resources:
-    - jobs
-    verbs:
-    - get
-    - list
-    - watch
-```
-
-Make sure your values matche to the above config.
-
-
+Values files:
+
+- `observability/helm-values/loki-7.7.0.yaml`
+- `observability/helm-values/fluent-bit-0.58.3.yaml`
+
+### Prerequisite: EBS CSI driver + StorageClass
+
+Loki keeps its data on a 20Gi EBS volume. Without the EBS CSI driver and the `ebs-aws` StorageClass, `loki-0` stays `Pending` (`pod has unbound immediate PersistentVolumeClaims`).
+
+1. Create an IAM role for the driver (EKS Pod Identity):
+    - Trusted entity: **Custom trust policy**
+        ```json
+        {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "Service": "pods.eks.amazonaws.com" },
+            "Action": ["sts:AssumeRole", "sts:TagSession"]
+          }]
+        }
+        ```
+    - Permissions: `AmazonEBSCSIDriverPolicy`
+    - Role name: `terraform-cluster-ebs-csi`
+
+2. Install the addon and link the role (the service account `ebs-csi-controller-sa` is created by the addon itself):
+
+    ```bash
+    aws eks create-addon --region ap-south-1 --cluster-name terraform-cluster \
+      --addon-name aws-ebs-csi-driver \
+      --pod-identity-associations serviceAccount=ebs-csi-controller-sa,roleArn=arn:aws:iam::<ACCOUNT_ID>:role/terraform-cluster-ebs-csi
+
+    aws eks wait addon-active --region ap-south-1 --cluster-name terraform-cluster --addon-name aws-ebs-csi-driver
+    ```
+
+3. Create the StorageClass:
+
+    ```bash
+    kubectl apply -f observability/storageclass.yaml
+    kubectl get storageclass          # ebs-aws (default), provisioner ebs.csi.aws.com
+    kubectl get pods -n kube-system | grep ebs
+    ```
+
+    ```
+    ebs-csi-controller-xxxxxxxxxx-xxxxx   6/6   Running
+    ebs-csi-controller-xxxxxxxxxx-xxxxx   6/6   Running
+    ebs-csi-node-xxxxx                    3/3   Running
+    ebs-csi-node-xxxxx                    3/3   Running
+    ```
 
 > [!NOTE]
->
->The reference should match to the elasticsearch CR name.
->
->```bash
->elasticsearchRef:
->  name: eck-elasticsearch
->```
+> The built-in `gp2` class uses the old in-tree provisioner. Use `ebs-aws` only.
 
-
-Install:
+### Install Loki
 
 ```bash
-helm upgrade -i eck-beats elastic/eck-beats --version 0.18.0 -f helm-values/eck-beats-0.18.0.yaml -n logging
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo add fluent https://fluent.github.io/helm-charts
+helm repo update
+
+helm upgrade -i loki grafana/loki --version 7.7.0 \
+  -f observability/helm-values/loki-7.7.0.yaml -n logging --create-namespace
+
+kubectl -n logging get pods,pvc
 ```
 
-Run:
+`loki-0` should reach `2/2 Running` and `storage-loki-0` should be `Bound`. The first minute shows `memberlist` warnings and a `503` readiness probe while Loki joins its own ring; that is normal for a single node.
+
+What the values do:
+
+- Single-binary mode (one pod), local EBS storage, **7 days retention** (the compactor enforces it).
+- Structured metadata is on, so `trace_id` can be stored without becoming a label.
+- To move to S3 later, see the commented block in the values file (needs a bucket and a Pod Identity role).
+
+### Install Fluent Bit
 
 ```bash
-kubectl get po -n logging
+helm upgrade -i fluent-bit fluent/fluent-bit --version 0.58.3 \
+  -f observability/helm-values/fluent-bit-0.58.3.yaml -n logging
 
-NAME                             READY   STATUS    RESTARTS   AGE
-eck-beats-beat-filebeat-lfxcn    1/1     Running   0          3m19s
-eck-beats-beat-filebeat-nr2nq    1/1     Running   0          3m19s
-eck-beats-beat-filebeat-xbtgn    1/1     Running   0          3m19s
-eck-elasticsearch-es-default-0   1/1     Running   0          57m
-elastic-operator-0               1/1     Running   0          98m
-
+kubectl -n logging get pods
 ```
 
-Check the CR:
+One `fluent-bit` pod per node, all `1/1`. What it does:
+
+- Tails `/var/log/containers/*.log`, adds pod / namespace / container metadata and parses the JSON log line.
+- Normalises the different level fields (`severity`, `level`, `levelname`) into one lowercase `level`.
+- Drops `debug` / `trace` lines and the load generator's logs to save storage (remove the two `grep` filters to keep everything).
+- Sends to Loki with only low-cardinality labels: `namespace`, `app`, `container`, `level`. Pod names and trace IDs stay inside the log line.
+- Skips the `logging` namespace so it does not collect its own logs.
+
+If Fluent Bit logs `no upstream connections available`, Loki is not ready yet. It buffers and retries, then you see `flush chunk ... succeeded`.
+
+### Check that logs arrive
 
 ```bash
-kubectl get beats -n logging
-
-NAME        HEALTH   AVAILABLE   EXPECTED   TYPE       VERSION   AGE
-eck-beats   green    3           3          filebeat   9.3.0     24m
-
+kubectl -n logging port-forward svc/loki 3100:3100 &
+sleep 2
+curl -s localhost:3100/loki/api/v1/labels
+curl -sG localhost:3100/loki/api/v1/query_range \
+  --data-urlencode 'query={namespace="kube-system"}' --data-urlencode 'limit=3'
+kill %1
 ```
 
-Installing **`eck-Kibana`:**
+The labels call should list `app`, `container`, `job`, `level`, `namespace`, `service_name`.
 
-Get the values:
+### Search logs in Grafana
+
+Loki is provisioned as a Grafana data source in `observability/helm-values/kube-prom-stack-81.6.3.yaml` (`grafana.additionalDataSources`, URL `http://loki.logging.svc.cluster.local:3100`). Apply it with the same Helm upgrade used for the Prometheus stack:
 
 ```bash
-helm show values elastic/eck-kibana --version 0.18.0 > observability/helm-values/eck-kibana-0.18.0.yaml
+helm upgrade kube-prometheus-stack prometheus-community/kube-prometheus-stack --version 81.6.3 \
+  -f observability/helm-values/kube-prom-stack-81.6.3.yaml -n monitoring
 ```
 
-Edit:
-
-vi **`observability/helm-values/eck-kibana-0.18.0.yaml`**
-
-```bash
-elasticsearchRef:
-  name: eck-elasticsearch
-  namespace: logging
+Open Grafana -> **Explore** -> data source **Loki**, then try:
 
 ```
-
-Install:
-
-```bash
-helm install eck-kibana elastic/eck-kibana --version 0.18.0 -f observability/helm-values/eck-kibana-0.18.0.yaml -n logging
+{namespace="boutique-app"}
+{namespace="boutique-app", app="frontend"}
+{namespace="boutique-app"} | json | level="error"
+{level="error"}
 ```
 
-It takes some time to run the pod and the CR, After 2-3 minutes check 
+Add several labels to narrow down, for example `app` plus `level`.
 
-```bash
-kubectl get kibana -n logging
-
-NAME         HEALTH   NODES   VERSION   AGE
-eck-kibana   green    1       9.3.0     3m10s
-```
-
-Check pods:
-
-```bash
-kubectl get po  -n logging
-
-NAME                             READY   STATUS    RESTARTS   AGE
-eck-beats-beat-filebeat-lfxcn    1/1     Running   0          7h24m
-eck-beats-beat-filebeat-nr2nq    1/1     Running   0          7h24m
-eck-beats-beat-filebeat-xbtgn    1/1     Running   0          7h24m
-eck-elasticsearch-es-default-0   1/1     Running   0          8h
-eck-kibana-kb-649c97899-2xn6p    1/1     Running   0          2m52s
-elastic-operator-0               1/1     Running   0          8h
-```
-
-Lets create an `httproute` and `targetgroupconfiguration` for kibana so that we can expose it through gatewayAPI
-
-**`observability/HTTProute-kibana.yaml`**
-
-```bash
-apiVersion: gateway.networking.k8s.io/v1beta1
-kind: HTTPRoute
-metadata:
-  name: kibana-route
-  namespace: logging
-spec:
-  hostnames:
-    - "kibana.albk8s.publicvm.com"
-  parentRefs:
-  - group: gateway.networking.k8s.io
-    namespace: default
-    kind: Gateway
-    name: app-alb-gateway
-    sectionName: http
-  - group: gateway.networking.k8s.io
-    namespace: default
-    kind: Gateway
-    name: app-alb-gateway
-    sectionName: https
-  rules:
-  - backendRefs:
-    - name: eck-kibana-kb-http
-      port: 5601
-```
-
-Take the `backendRefs` in `httproute` and `targetReference` in `targetgroupconfiguration` from the service:
-
-```bash
-kubectl get svc -n logging
-
-NAME                                 TYPE        CLUSTER-IP       EXTERNAL-IP   PORT(S)    AGE
-eck-elasticsearch-es-default         ClusterIP   None             <none>        9200/TCP   8h
-eck-elasticsearch-es-http            ClusterIP   172.20.122.122   <none>        9200/TCP   8h
-eck-elasticsearch-es-internal-http   ClusterIP   172.20.45.237    <none>        9200/TCP   8h
-eck-elasticsearch-es-transport       ClusterIP   None             <none>        9300/TCP   8h
-eck-kibana-kb-http                   ClusterIP   172.20.132.127   <none>        5601/TCP   11m
-elastic-operator-webhook             ClusterIP   172.20.227.48    <none>        443/TCP    9h
-
-```
-
-Docs: [https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/guide/gateway/customization/#customizing-services-target-groups-using-targetgroupconfiguration-crd](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/guide/gateway/customization/#customizing-services-target-groups-using-targetgroupconfiguration-crd)
-
-**`observability/target-grp-kibana.yaml`**
-
-Dont forget to add health check
-
-```bash
-apiVersion: gateway.k8s.aws/v1beta1
-kind: TargetGroupConfiguration
-metadata:
-  name: kibana-tg-config
-  namespace: logging
-spec:
-  targetReference:
-    name: eck-kibana-kb-http 
-  defaultConfiguration:
-    targetType: ip
-    protocol: HTTPS
-    healthCheckConfig:
-      healthCheckProtocol: HTTPS
-      healthCheckPath: /api/status
-```
-
-Now apply the files:
-
-```bash
-kubectl apply -f observability/HTTProute-kibana.yaml
-```
-
-```bash
-kubectl apply -f observability/target-grp-kibana.yaml
-```
-
-Verify:
-
-```bash
-kubectl get httproute -n logging
-NAME           HOSTNAMES               AGE
-kibana-route   ["kibana.albk8s.publicvm.com"]   74s
-```
-
-```bash
-kubectl get targetgroupconfiguration -n logging
-NAME               SERVICE-NAME         AGE
-kibana-tg-config   eck-kibana-kb-http   85s
-```
-
-Head to the browser and access you kibana UI using the host name “`kibana.dsvault.in`”
-
-![image.png](docs/images/image%2028.png)
-
-The defaukt user is  **`elastic` .** Get you password from the below command
-
-```bash
-kubectl get secret eck-elasticsearch-es-elastic-user -n logging -o go-template='{{.data.elastic | base64decode}}'
-```
-
-Go to discover section:
-
-![image.png](docs/images/image%2029.png)
-
-In search field section search for “`namespace`” and the select `kubernetes.namespace`
-
-Click on that and select your app namepsace 
-
-![image.png](docs/images/image%2030.png)
-
-Click on the plus icon to view the logs from the namespace
-
-![image.png](docs/images/image%2031.png)
-
-See the logs:
-
-![image.png](docs/images/image%2032.png)
-
-Expand it to see the full logs i json or table format:
-
-![image.png](docs/images/image%2033.png)
-
-Similarly you can check any pod’s logs by adding the right field, You can even filter to by adding multiple labels.
-
-For example i can see the logs for `frontend` app, by adding the field `app`
-
-![image.png](docs/images/image%2034.png)
-
-![image.png](docs/images/image%2035.png)
-
-Now i can only see `frontend` pod’s log in the `boutique-app` namespace
+> [!NOTE]
+> If you earlier installed the Elasticsearch stack, remove it once Loki works:
+> `helm uninstall eck-kibana eck-beats eck-elasticsearch eck-operator -n logging`
+> and delete its PVCs (`kubectl -n logging delete pvc -l elasticsearch.k8s.elastic.co/cluster-name`).
 
 # Scaling & Reliability
 
@@ -3091,19 +2709,19 @@ kubectl top pods -n boutique-app
 
 If CPU crosses 5% of the requests, replicas increase.
 
-### Observe in Kibana
+### Observe in Grafana
 
-In Kibana:
-
-Filter:
+In Grafana -> Explore -> Loki:
 
 ```
-kubernetes.deployment.name: "frontend"
+{namespace="boutique-app", app="frontend"}
 ```
 
-You’ll see more pods appearing.
+You will see log lines from more `frontend` pods as the replicas increase. For the replica count over time, use the Prometheus data source with:
 
-You can even create a visualization showing replica count over time.
+```
+kube_deployment_status_replicas{namespace="boutique-app", deployment="frontend"}
+```
 
 ---
 
@@ -3147,6 +2765,13 @@ Run in the local machine (Where you intially ran terraform):
 ```bash
 terraform destroy -auto-approve
 ```
+
+Resources created outside Terraform that you must remove by hand (see `docs/manual-infra-steps.md`):
+
+- The ALB, created by the Gateway (`kubectl delete gateway app-alb-gateway` before `terraform destroy`)
+- EKS addon `aws-ebs-csi-driver` and IAM role `terraform-cluster-ebs-csi`
+- The imported ACM certificate for `*.albk8s.publicvm.com`
+- EBS volumes left by Loki / Prometheus / Grafana PVCs (`kubectl delete pvc -A --all` for those namespaces first)
 ---
 ---
 ---
@@ -3291,3 +2916,98 @@ helm install boutique oci://ghcr.io/laxmikantagiri/onlineboutique --version 0.10
                                         End
 ---
 ---
+
+
+---
+
+# Runbook: what was done, in order (revision notes)
+
+A chronological record of the build, with the problems hit and how each was fixed. Detailed
+commands for the manual AWS / cluster steps are in `docs/manual-infra-steps.md`.
+Account `010728188896`, region `ap-south-1`, cluster `terraform-cluster`, domain `*.albk8s.publicvm.com`.
+
+## 1. CI pipeline (GitHub Actions)
+
+Files: `.github/workflows/ci-trigger.yaml` (detect + matrix), `microservice-ci.yaml` (build, scan, push).
+
+- Change detection builds only services whose files changed (`git diff before..sha`); first push or manual run builds all.
+- **Concurrency:** one build per service/ref, queued (not cancelled), so a commit is never skipped.
+- **Caching:** `docker/build-push-action` with `cache-from/to type=gha,scope=<service>`. Plain `docker build --cache-to=type=gha` does not work.
+- **Manual trigger:** `workflow_dispatch` with input `service` (`all` or a folder name).
+- **Trivy:** report only (`exit-code: 0`). JSON report uploaded as artifact `trivy-report-<service>`, summary table + warning annotation on the run. Pinned `trivy-action` by SHA (tag is `v0.36.0`, not `0.28.0`).
+- **cartservice:** Dockerfile is in `src/cartservice/src`, so the build context is switched for that service.
+- **Findings fixed:** Go builder image bumped to `golang:1.26.11-alpine` (frontend, productcatalog, checkout, shipping); Python base `python:3.14.10-alpine` + `apk upgrade`; vulnerable pins recompiled with `uv pip compile` (certifi, protobuf, pyasn1, urllib3).
+- `.gitignore` / `.dockerignore` added (keys, certs, zips, state, `.terraform`).
+- Images: `ghcr.io/rakarunaesh/microservices-demo/<service>:sha-<commit>`. Packages must be **public** (or use a pull secret).
+
+| Problem | Fix |
+|---|---|
+| `Unable to resolve action trivy-action@0.28.0` | Old workflow in the pushed commit; tag needs the `v` prefix. Push the fix, start a new run (re-run replays the old commit) |
+| `failed to read dockerfile` for cartservice | Build context `./src/cartservice/src` |
+| Job fails on Trivy HIGH/CRITICAL | Fix base image / dependencies, or keep report-only |
+
+## 2. Terraform / AWS base
+
+- Region changed to `ap-south-1` (provider, AZs). State backend bucket `gitops-eks-actions-infra-010728188896-ap-south-1-an` (versioning on, public access blocked).
+- Bastion SSH: `bastion-sg` allows the IP that ran `terraform apply` plus `var.extra_ssh_cidrs` (`terraform/variables.tf`). The SG rule goes stale when your public IP changes, which shows as `ssh` hanging at `Connecting to ...`.
+- Key is `terraform/bastion-key.pem` (not the project root).
+
+## 3. TLS, domain and gateway
+
+1. Certificate from Let's Encrypt for `albk8s.publicvm.com` and `*.albk8s.publicvm.com`.
+2. **Import into ACM (ap-south-1)** with the full chain: certificate = leaf only, chain = `ca.cer` (intermediate `YR2` + `Root YR`). Putting the leaf in the chain field gives `unable to get local issuer certificate`. Re-import to the same ARN to fix.
+3. `gateway-api-manifests/alb-config.yaml` references the ACM ARN; `gateway.yaml` has `http` (80) and `https` (443) listeners for `*.albk8s.publicvm.com`.
+4. DNS: wildcard `CNAME *.albk8s.publicvm.com -> <ALB hostname>`. A cached NXDOMAIN on the home router can hide a new record for ~20 minutes; test with `dig @1.1.1.1`.
+5. Imported certificates are not auto-renewed (expires 2027-02-26): re-import before then.
+
+## 4. Load balancer controller and Gateway API
+
+- Install via Helm with Pod Identity (`aws-load-balancer-controller` service account).
+- **Crash loop** `no matches for kind "TLSRoute"`: `NLBGatewayAPI=true` needs experimental CRDs. Set `controllerConfig.featureGates.NLBGatewayAPI=false` (only ALB/HTTPRoute is used). Installing experimental CRDs on top of standard is blocked by the `safe-upgrades` policy.
+- **`Failed to patch route status ... status.parents[].conditions: Required value`** (hundreds per second): old controller 3.0.0 against newer Gateway API CRDs. Upgraded to chart `3.7.0` using a values file (`helm get values eks -n kube-system -o yaml > lbc-values.yaml`, then `helm upgrade ... --version 3.7.0 -f lbc-values.yaml`). `--reuse-values` fails on a chart with new keys (`certManagement.defaultPCAARN` nil pointer).
+- Keep `serviceAccount.create: false` and `serviceAccount.name: aws-load-balancer-controller` or the Pod Identity role is lost.
+- Shield warning (`SubscriptionRequiredException`) is harmless; `enableShield/enableWaf/enableWafv2: false` silences it.
+- Each Service exposed through the ALB needs a `TargetGroupConfiguration` (`targetType: ip`).
+
+## 5. Argo CD and the application
+
+- Argo CD installed from chart `9.4.0` with `argocd/argocd-values-9.4.0.yaml` (`global.domain` set, `server.insecure: true`, HTTPRoute for `argocd.albk8s.publicvm.com`).
+- Application `argocd/argocd-apps/boutique-app.yaml` points at **this repo** (`rakarunaesh/EKS-gitops-microservices-demo`). An old copy pointing at the upstream repo deployed upstream's manifests (`app.devopsdock.site`); re-applying the file switches it.
+- Root `kustomization.yaml` renders the Helm chart `onlineboutique` from `oci://ghcr.io/rakarunaesh` plus the app HTTPRoute and target group. Chart values: `helm-chart/values.yaml` (image tags `sha-<commit>`).
+- Publishing the chart: workflow `.github/workflows/helm-chart.yaml` (or `helm push`). `403 permission_denied: write_package` means the package exists but the repo has no write access: package settings -> Manage Actions access -> add the repo with Write, or delete the empty package and re-run. The package must be **public** for Argo CD (`401 unauthorized` otherwise).
+- Argo needs `kustomize.buildOptions: "--enable-helm"` (set in the values).
+- `shoppingassistantservice` is built but has no chart template, so it is not deployed.
+
+## 6. Image updater
+
+- `argocd/argo-image-updater-values-1.0.5.yaml` (registry `ghcr`, no credentials for public images) and `argocd/image-updater.yaml` (11 images, tag regex `^sha-[a-f0-9]{7,40}$`, `newest-build`).
+- Updates the live Application (no Git write-back). Re-applying `boutique-app.yaml` resets tags to the ones in `values.yaml` until the updater runs again.
+
+## 7. Observability
+
+Namespaces: `monitoring` (Prometheus, Grafana, Alertmanager), `logging` (Loki, Fluent Bit).
+
+1. **EBS CSI driver** (needed for every PVC): IAM role `terraform-cluster-ebs-csi` (trust `pods.eks.amazonaws.com`), addon `aws-ebs-csi-driver` with the Pod Identity association, then `kubectl apply -f observability/storageclass.yaml` (`ebs-aws`). Without them: `unbound immediate PersistentVolumeClaims` / `storageclass "ebs-aws" not found`.
+2. **kube-prometheus-stack 81.6.3**: create the `alertmanager-slack-webhook` secret first, then `helm upgrade -i ... -f observability/helm-values/kube-prom-stack-81.6.3.yaml`. Then the Grafana/Prometheus target groups and HTTPRoutes. Alertmanager sends to Slack; `Watchdog`/`InfoInhibitor` go to a `null` receiver; EKS-hidden control-plane rules are disabled.
+3. **Loki 7.7.0** (single binary, 20Gi EBS, 7 days retention) and **Fluent Bit 0.58.3** (DaemonSet -> Loki; labels `namespace`, `app`, `container`, `level`; debug lines and load generator dropped). Loki is provisioned as a Grafana data source.
+4. Search logs in Grafana -> Explore -> Loki, for example `{namespace="boutique-app", app="frontend"} | json | level="error"`.
+5. Elasticsearch / Filebeat / Kibana were removed (Loki + Fluent Bit are far lighter).
+
+| Problem | Fix |
+|---|---|
+| `helm upgrade`: another operation is in progress | `kubectl -n monitoring delete secret sh.helm.release.v1.kube-prometheus-stack.v<N>` for the `pending-*` revision, then upgrade again (run in `tmux`) |
+| Grafana admin login fails | `grafana cli admin reset-admin-password`, or restart the Grafana deployment |
+| node-exporter `Pending` (`Too many pods`) | Node at its pod limit (~29): add a node, move stateless pods off the full node |
+| `[FIRING:2]` in Slack | `Watchdog` (always firing) and a manual `TestAlert` |
+
+## 8. Capacity and cost
+
+- Two `c7i-flex.large` nodes fill up (pod limit and CPU requests). Scale the node group to 3 (`minSize=2,desiredSize=3` to avoid Terraform drift). Longer term: VPC CNI prefix delegation or larger instances.
+- To pause overnight: node group `desiredSize=0` and stop the bastion. The control plane, NAT gateway and ALB keep billing. An ALB cannot be paused (delete the Gateway to remove it, then the hostname changes).
+
+## 9. Open items
+
+- Apply `argocd/image-updater.yaml` and test with a CI run.
+- Tempo + OTel collector change (currently exports to Google Cloud only), span metrics, one Grafana dashboard.
+- App alert rules and a webhook receiver for the AI SRE agent (LangGraph: triage -> RCA -> human approval -> fix).
+- Rotate the Slack webhook, delete the TLS key and zip from the bastion, re-import the certificate before 2027-02-26.

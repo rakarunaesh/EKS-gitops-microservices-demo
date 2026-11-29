@@ -161,7 +161,9 @@ config:
     - name: ghcr
       api_url: https://ghcr.io
       prefix: ghcr.io
-      credentials: pullsecret:argocd/ghcr-secret
+      # Images are public, so no credentials are needed. For private packages, create the
+      # ghcr-secret (PAT with read:packages) and uncomment:
+      # credentials: pullsecret:argocd/ghcr-secret
     # - name: Docker Hub
     #   api_url: https://registry-1.docker.io
     #   ping: yes

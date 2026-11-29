@@ -1,0 +1,112 @@
+# Fluent Bit DaemonSet: ships container logs to Loki.
+# Install:
+#   helm repo add fluent https://fluent.github.io/helm-charts
+#   helm upgrade -i fluent-bit fluent/fluent-bit --version 0.58.3 -f fluent-bit-0.58.3.yaml -n logging
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 160Mi
+
+tolerations:
+  - operator: Exists          # run on every node
+
+serviceMonitor:
+  enabled: true
+  additionalLabels:
+    release: kube-prometheus-stack
+
+# Normalises the many "level" field names the services use (logrus: severity,
+# pino: numeric level, python-json-logger: levelname) into one lowercase `level`.
+luaScripts:
+  normalize_level.lua: |
+    local numeric = { [10]="trace", [20]="debug", [30]="info", [40]="warn", [50]="error", [60]="fatal" }
+    function normalize_level(tag, timestamp, record)
+      local lvl = record["severity"] or record["level"] or record["levelname"] or record["log.level"]
+      if type(lvl) == "number" then
+        lvl = numeric[lvl] or "info"
+      elseif type(lvl) == "string" then
+        lvl = string.lower(lvl)
+        if lvl == "warning" then lvl = "warn" end
+      else
+        lvl = "unknown"
+      end
+      record["level"] = lvl
+      return 1, timestamp, record
+    end
+
+config:
+  service: |
+    [SERVICE]
+        Daemon Off
+        Flush 1
+        Log_Level info
+        Parsers_File /fluent-bit/etc/parsers.conf
+        Parsers_File /fluent-bit/etc/conf/custom_parsers.conf
+        HTTP_Server On
+        HTTP_Listen 0.0.0.0
+        HTTP_Port 2020
+        Health_Check On
+        storage.path /var/fluent-bit/state/flb-storage/
+        storage.sync normal
+        storage.backlog.mem_limit 5M
+
+  inputs: |
+    [INPUT]
+        Name tail
+        Path /var/log/containers/*.log
+        multiline.parser docker, cri
+        Tag kube.*
+        Mem_Buf_Limit 10MB
+        Skip_Long_Lines On
+        Refresh_Interval 10
+        storage.type filesystem
+        # Don't collect our own logs or the logging namespace (avoids feedback loops)
+        Exclude_Path /var/log/containers/*_logging_*.log
+
+  filters: |
+    # Adds pod/namespace/container metadata and parses the JSON log line.
+    [FILTER]
+        Name kubernetes
+        Match kube.*
+        Kube_URL https://kubernetes.default.svc:443
+        Kube_CA_File /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        Kube_Token_File /var/run/secrets/kubernetes.io/serviceaccount/token
+        Merge_Log On
+        Keep_Log Off
+        K8S-Logging.Parser On
+        K8S-Logging.Exclude On
+        Labels On
+        Annotations Off
+
+    [FILTER]
+        Name lua
+        Match kube.*
+        script /fluent-bit/scripts/normalize_level.lua
+        call normalize_level
+
+    # Cost control: drop debug lines (the Go services log at debug level) and the
+    # load generator's chatter. Remove these two rules to keep everything.
+    [FILTER]
+        Name grep
+        Match kube.*
+        Exclude level ^(debug|trace)$
+
+    [FILTER]
+        Name grep
+        Match kube.*
+        Exclude $kubernetes['labels']['app'] ^loadgenerator$
+
+  outputs: |
+    # Only a few LOW-cardinality labels. trace_id / pod names stay inside the log line.
+    [OUTPUT]
+        Name loki
+        Match kube.*
+        Host loki.logging.svc.cluster.local
+        Port 3100
+        Labels job=fluent-bit, namespace=$kubernetes['namespace_name'], app=$kubernetes['labels']['app'], container=$kubernetes['container_name'], level=$level
+        Remove_keys kubernetes, stream, _p
+        Line_Format json
+        Retry_Limit 5
